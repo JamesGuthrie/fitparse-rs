@@ -5,6 +5,21 @@ use quote::{format_ident, quote};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+/// Check if a cell has a meaningful value (not empty and not an empty string)
+fn has_value(cell: &DataType) -> bool {
+    !cell.is_empty() && cell.get_string().map_or(true, |s| !s.is_empty())
+}
+
+/// Extract a float value from a cell, handling both numeric and string representations
+fn cell_as_f64(cell: &DataType) -> Option<f64> {
+    match cell {
+        DataType::Float(v) => Some(*v),
+        DataType::Int(v) => Some(*v as f64),
+        DataType::String(v) => v.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
 // the fields in these structs are mostly duplicated from code in src/profile/parser.rs
 #[derive(Clone, Debug)]
 pub struct FitProfile {
@@ -144,7 +159,11 @@ impl MessageDefinition {
         Self {
             name: name.to_string(),
             struct_ident,
-            comment: doc_comment(comment.or_else(|| Some(format!("{} message definition", name)))),
+            comment: doc_comment(
+                comment
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| Some(format!("{name} message definition"))),
+            ),
             field_map: BTreeMap::new(),
         }
     }
@@ -217,7 +236,11 @@ impl MessageFieldDefinition {
             subfields: Vec::new(),
             components: Vec::new(),
             raw_components,
-            comment: doc_comment(comment.map(|v| format!(" * {}: {}", name, v))),
+            comment: doc_comment(
+                comment
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|v| format!(" * {}: {}", name, v)),
+            ),
         }
     }
 
@@ -330,6 +353,8 @@ fn base_type_to_rust_type(base_type_str: &str) -> &'static str {
         "uint16" | "uint16z" => "u16",
         "sint32" => "i32",
         "uint32" | "uint32z" => "u32",
+        "sint64" => "i64",
+        "uint64" | "uint64z" => "u64",
         _ => panic!("unsupported base_type for enum field: {base_type_str}"),
     }
 }
@@ -378,7 +403,7 @@ fn bare_number_literal(value: i64) -> Literal {
 }
 
 fn doc_comment(comment: Option<String>) -> TokenStream {
-    if let Some(v) = comment {
+    if let Some(v) = comment.filter(|s| !s.trim().is_empty()) {
         quote!(#[doc = #v])
     } else {
         TokenStream::new()
@@ -390,7 +415,7 @@ fn process_types(sheet: &Range<DataType>) -> Vec<FieldTypeDefintion> {
     let mut field_types: Vec<FieldTypeDefintion> = Vec::new();
 
     for row in sheet.rows().skip(1) {
-        if !row[0].is_empty() {
+        if has_value(&row[0]) {
             // extract enum name
             let enum_name = row[0].get_string().map_or_else(
                 || panic!("Enum type name must be a string row={row:?}."),
@@ -404,7 +429,7 @@ fn process_types(sheet: &Range<DataType>) -> Vec<FieldTypeDefintion> {
             );
             let comment = row[4].get_string().map(std::string::ToString::to_string);
             field_types.push(FieldTypeDefintion::new(&enum_name, rust_type, comment));
-        } else if !row[2].is_empty() {
+        } else if has_value(&row[2]) {
             let Some(field_type) = field_types.last_mut() else {
                 panic!("field_types vector was empty!")
             };
@@ -420,8 +445,11 @@ fn process_types(sheet: &Range<DataType>) -> Vec<FieldTypeDefintion> {
             let value = match &row[3] {
                 DataType::Float(v) => *v as i64,
                 DataType::Int(v) => *v,
-                DataType::String(v) => {
+                DataType::String(v) if v.starts_with("0x") || v.starts_with("0X") => {
                     i64::from_str_radix(&v[2..], 16).expect("Failed to parse hex string to i64")
+                }
+                DataType::String(v) => {
+                    v.trim().parse::<i64>().unwrap_or_else(|_| panic!("Failed to parse string value '{v}' as integer, row={row:?}"))
                 }
                 _ => {
                     panic!("Unsupported enum variant value data type row={row:?}.");
@@ -442,8 +470,8 @@ fn parse_message_field_components(row: &[DataType]) -> Vec<MessageFieldComponent
 
     // parse out the fields into iterators
     let names: Vec<String> = match row[5].get_string() {
-        Some(v) => split_csv_string!(v).collect(),
-        None => {
+        Some(v) if !v.trim().is_empty() => split_csv_string!(v).collect(),
+        _ => {
             return components;
         }
     };
@@ -546,10 +574,11 @@ fn process_components(
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn new_message_field_definition(row: &[DataType]) -> MessageFieldDefinition {
-    let def_number = match row[1] {
-        DataType::Float(v) => v as u8,
-        DataType::Int(v) => v as u8,
-        _ => panic!("Field defintiton number must be an integer, row={row:?}."),
+    let def_number = match &row[1] {
+        DataType::Float(v) => *v as u8,
+        DataType::Int(v) => *v as u8,
+        DataType::String(v) => v.trim().parse::<u8>().unwrap_or_else(|_| panic!("Field definition number must be a valid integer, got '{v}', row={row:?}.")),
+        _ => panic!("Field definition number must be an integer, row={row:?}."),
     };
     let name = row[2]
         .get_string()
@@ -564,9 +593,9 @@ fn new_message_field_definition(row: &[DataType]) -> MessageFieldDefinition {
         def_number,
         name,
         ftype,
-        row[4].is_empty(),
-        row[6].get_float().unwrap_or(1.0),
-        row[7].get_float().unwrap_or(0.0),
+        !has_value(&row[4]),
+        cell_as_f64(&row[6]).unwrap_or(1.0),
+        cell_as_f64(&row[7]).unwrap_or(0.0),
         row[8].get_string().unwrap_or(""),
         row[10].as_string().map_or(false, |v| v == "1"),
         components,
@@ -598,7 +627,7 @@ fn process_messages(sheet: &Range<DataType>) -> Vec<MessageDefinition> {
     // process messages and fields
     for row in rows {
         // begin new message function
-        if !row[0].is_empty() {
+        if has_value(&row[0]) {
             if let Some(v) = row[0].get_string() {
                 messages.push(msg);
                 msg = MessageDefinition::new(
@@ -608,11 +637,11 @@ fn process_messages(sheet: &Range<DataType>) -> Vec<MessageDefinition> {
             } else {
                 panic!("Message name must be a string row={row:?}.");
             }
-        } else if !row[1].is_empty() {
+        } else if has_value(&row[1]) {
             field = new_message_field_definition(row);
             last_def_number = field.def_number;
             msg.field_map.insert(field.def_number, field);
-        } else if !row[2].is_empty() {
+        } else if has_value(&row[2]) {
             // process sub field
             let parent = msg
                 .field_map
